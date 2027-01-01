@@ -120,7 +120,7 @@ def test_wall_check_ignores_first_person_viewmodel(world):
     H.addViewmodelWall(0, 10, -10)
     H.runFrames(1 / 60, 60)
     assert H.target() == "Target: Enemy"
-    _, _, _, _, _, _, lz = camera(H)
+    lz = camera(H)[5]
     assert approx(lz, -1)
 
 
