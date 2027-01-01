@@ -526,6 +526,10 @@ function H.gameCamera(px, py, pz, lx, ly, lz)
 end
 function H.clearGameCamera() GAME_CAM = nil end
 function H.target() return infoLabel().Text end
+function H.targetScreen()
+  local p = projectPoint(Camera._props.CFrame, Camera._props.ViewportSize, enemyHead._props.Position)
+  return p.X, p.Y
+end
 function H.circleVisible() return fovCircle().Visible end
 function H.healthBarFor(name)
   local gui = screenGui()

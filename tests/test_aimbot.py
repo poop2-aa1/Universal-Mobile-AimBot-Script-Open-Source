@@ -100,18 +100,16 @@ def test_free_mouse_circle_follows_cursor_in_viewport_space(world):
     H = world
     H.setMouseBehavior("Default")
     H.setInput("MouseMovement", 900, 560)
-    H.setTargetScreen(900, 560)
+    H.setTargetScreen(930, 540)  # 37 px from the cursor, inside the 80px FOV
     H.runFrames(1 / 60, 120)
 
     _, xo, _, yo, *_ = circle(H)
     # Cursor viewport position: not shifted by the 36px top-bar inset.
     assert approx(xo, 900) and approx(yo, 560)
-    # The target stays under the cursor for the whole turn, so aim converges.
+    # The camera turns so the target settles under the cursor, not the crosshair.
     assert H.target() == "Target: Enemy"
-    _, _, _, lx, ly, lz = camera(H)
-    assert approx(lx, 0.3616, 1e-2)
-    assert approx(ly, -0.2781, 1e-2)
-    assert approx(lz, -0.8901, 1e-2)
+    sx, sy = H.targetScreen()
+    assert approx(sx, 900, 1.0) and approx(sy, 560, 1.0)
 
     # A target at the screen center is outside a cursor-scoped FOV.
     H.setTargetScreen(*CENTER)
