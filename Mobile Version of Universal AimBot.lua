@@ -252,14 +252,22 @@ local function getCrosshairOrigin()
     return Vector2.new(projected.X, projected.Y)
 end
 
--- Cursor position in viewport pixels. The legacy Mouse ray maps the cursor
--- through the camera with the GUI inset handled, so projecting a far point
--- along it gives a position comparable with WorldToViewportPoint.
-local function getCursorOrigin()
+local function getCursorRayDirection()
     local mouse = LocalPlayer:GetMouse()
     local unitRay = mouse and mouse.UnitRay
     local dir = unitRay and unitRay.Direction
     if dir and dir.Magnitude > 0.000001 then
+        return dir
+    end
+    return nil
+end
+
+-- Cursor position in viewport pixels. The legacy Mouse ray maps the cursor
+-- through the camera with the GUI inset handled, so projecting a far point
+-- along it gives a position comparable with WorldToViewportPoint.
+local function getCursorOrigin()
+    local dir = getCursorRayDirection()
+    if dir then
         local farPoint = Camera.CFrame.Position + dir * 1000
         local projected, onScreen = Camera:WorldToViewportPoint(farPoint)
         if projected.Z > 0 and onScreen then
@@ -456,6 +464,48 @@ RunService.RenderStepped:Connect(function()
     setCameraCFrame(AimState.CFrame)
 end)
 
+-- The camera CFrame that points at the target. With a free mouse the rotation
+-- is chosen so the target ends up under the cursor (the aim origin); otherwise
+-- the camera center (the crosshair) looks at the target.
+local function buildAimCFrame(targetPos)
+    local camPos = Camera.CFrame.Position
+    local toTarget = targetPos - camPos
+    local dist = toTarget.Magnitude
+    if dist < 0.001 then return nil end
+    local targetDir = toTarget / dist
+    if usesCursorAim() then
+        local rayDir = getCursorRayDirection()
+        if rayDir then
+            -- Shortest-arc rotation that turns the cursor ray onto the target.
+            local dot = rayDir.X * targetDir.X + rayDir.Y * targetDir.Y + rayDir.Z * targetDir.Z
+            local cx = rayDir.Y * targetDir.Z - rayDir.Z * targetDir.Y
+            local cy = rayDir.Z * targetDir.X - rayDir.X * targetDir.Z
+            local cz = rayDir.X * targetDir.Y - rayDir.Y * targetDir.X
+            local sinv = math.sqrt(cx * cx + cy * cy + cz * cz)
+            if sinv < 0.000001 then
+                return CFrame.new(camPos, camPos + targetDir)
+            end
+            local kx, ky, kz = cx / sinv, cy / sinv, cz / sinv
+            local cosv = dot
+            local function rotate(v)
+                local proj = kx * v.X + ky * v.Y + kz * v.Z
+                local ax = ky * v.Z - kz * v.Y
+                local ay = kz * v.X - kx * v.Z
+                local az = kx * v.Y - ky * v.X
+                return Vector3.new(
+                    v.X * cosv + ax * sinv + kx * proj * (1 - cosv),
+                    v.Y * cosv + ay * sinv + ky * proj * (1 - cosv),
+                    v.Z * cosv + az * sinv + kz * proj * (1 - cosv))
+            end
+            local newLook = rotate(Camera.CFrame.LookVector)
+            if newLook.Magnitude > 0.000001 then
+                return CFrame.new(camPos, camPos + newLook)
+            end
+        end
+    end
+    return CFrame.new(camPos, targetPos)
+end
+
 local function applyAim(targetCF, dt)
     local applied
     if ProtectionSettings.HardAim then
@@ -520,9 +570,14 @@ local function update(dt)
         end
 
         if target and targetPart and (targetPart.Position - Camera.CFrame.Position).Magnitude > 0.05 then
-            local targetCF = CFrame.new(Camera.CFrame.Position, targetPart.Position)
-            applyAim(targetCF, dt)
-            InfoLabel.Text = "Target: " .. target.Name
+            local targetCF = buildAimCFrame(targetPart.Position)
+            if targetCF then
+                applyAim(targetCF, dt)
+                InfoLabel.Text = "Target: " .. target.Name
+            else
+                AimState.CFrame = nil
+                InfoLabel.Text = "Target: None"
+            end
         else
             AimState.CFrame = nil
             InfoLabel.Text = "Target: None"

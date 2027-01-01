@@ -43,6 +43,10 @@ V3mt = {
     if type(a) == "number" then return newV3(b.X * a, b.Y * a, b.Z * a) end
     return newV3(a.X * b, a.Y * b, a.Z * b)
   end,
+  __div = function(a, b)
+    if type(b) == "number" then return newV3(a.X / b, a.Y / b, a.Z / b) end
+    return newV3(a / b.X, a / b.Y, a / b.Z)
+  end,
 }
 Vector3 = {new = newV3}
 
