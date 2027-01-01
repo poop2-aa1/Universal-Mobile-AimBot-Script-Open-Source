@@ -1,16 +1,4 @@
-"""Regression tests for "Mobile Version of Universal AimBot.lua".
-
-Roblox's engine cannot run outside Roblox, so these tests load the real script
-inside an embedded Lua runtime (lupa) against a compact Roblox API shim
-(tests/roblox_shim.lua). They cover the behavior fixed in this change:
-
-* FOV circle and aim origin follow the crosshair (screen center) with a controller.
-* Aimbot still applies when the game overwrites Camera.CFrame every frame (Urban Reload FPS camera).
-* Wall check ignores first-person viewmodels, local character and non-collidable parts.
-* Custom rigs whose aim part is not literally named "Head" still resolve.
-* Protection is enabled by default, matching the ON state of the UI toggle.
-"""
-
+"""Regression tests for the aim script, driven through the Lua shim (lupa)."""
 from pathlib import Path
 
 import pytest
@@ -18,6 +6,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "Mobile Version of Universal AimBot.lua"
 SHIM = Path(__file__).resolve().with_name("roblox_shim.lua")
+CENTER = (640.0, 360.0)
+DEFAULT_FOV = 80
 
 
 def approx(a, b, tol=1e-2):
@@ -35,32 +25,136 @@ def world():
 
 def circle(H):
     c = H.circle()
-    return c.xs, c.xo, c.ys, c.yo, c.visible, c.sizeX, c.sizeY
+    return float(c.xs), float(c.xo), float(c.ys), float(c.yo), c.visible, float(c.sizeX), float(c.sizeY)
 
 
 def camera(H):
     c = H.cam()
-    return c.x, c.y, c.z, c.lx, c.ly, c.lz
+    return float(c.x), float(c.y), float(c.z), float(c.lx), float(c.ly), float(c.lz)
+
+
+# ---------------- aim origin & FOV circle placement ----------------
+
+def test_touch_circle_is_centered_on_crosshair(world):
+    H = world
+    H.setDevice(True, False)        # phone: touch input only
+    H.setInput("Touch", 100, 250)   # stale mouse location must be ignored
+    H.setTargetScreen(*CENTER)
+    H.runFrames(1 / 60, 10)
+
+    xs, xo, ys, yo, visible, size_x, size_y = circle(H)
+    assert (xs, ys) == (0.0, 0.0)
+    assert approx(xo, 640) and approx(yo, 360)
+    assert visible is True
+    assert approx(size_x, 2 * DEFAULT_FOV) and approx(size_y, 2 * DEFAULT_FOV)
+
+
+def test_touch_aims_through_crosshair_not_mouse_location(world):
+    H = world
+    H.setDevice(True, False)
+    H.setInput("Touch", 100, 250)
+    H.setTargetScreen(*CENTER)
+    H.runFrames(1 / 60, 60)
+    assert H.target() == "Target: Enemy"
+    x, y, z, lx, ly, lz = camera(H)
+    assert approx(x, 0) and approx(y, 10) and approx(z, 0)
+    assert approx(lx, 0) and approx(ly, 0) and approx(lz, -1)
+
+
+def test_mobile_uses_crosshair_even_when_last_input_is_keyboard(world):
+    H = world
+    H.setDevice(True, False)
+    H.setInput("Keyboard", 100, 250)
+    H.setTargetScreen(*CENTER)
+    H.runFrames(1 / 60, 5)
+    _, xo, _, yo, *_ = circle(H)
+    assert approx(xo, 640) and approx(yo, 360)
+    assert H.target() == "Target: Enemy"
 
 
 def test_controller_circle_is_centered_on_crosshair(world):
     H = world
-    H.setInput("Gamepad1", 100, 250)  # stale mouse position far from the crosshair
-    H.setTargetScreen(640, 360)
-    H.runFrames(1 / 60, 60)
-
-    xs, xo, ys, yo, visible, size_x, size_y = circle(H)
-    assert (float(xs), float(xo), float(ys), float(yo)) == (0.5, 0.0, 0.5, 0.0)
+    H.setInput("Gamepad1", 100, 250)
+    H.setTargetScreen(*CENTER)
+    H.runFrames(1 / 60, 10)
+    _, xo, _, yo, visible, size_x, size_y = circle(H)
+    assert approx(xo, 640) and approx(yo, 360)
     assert visible is True
-    assert approx(size_x, 40) and approx(size_y, 40)
+    assert approx(size_x, 2 * DEFAULT_FOV) and approx(size_y, 2 * DEFAULT_FOV)
 
+
+def test_locked_mouse_fps_camera_uses_crosshair_not_cursor(world):
+    H = world
+    H.setMouseBehavior("LockCenter")  # Urban Reload locks the cursor to the center
+    H.setInput("MouseMovement", 100, 250)
+    H.setTargetScreen(*CENTER)
+    H.runFrames(1 / 60, 60)
+    _, xo, _, yo, *_ = circle(H)
+    assert approx(xo, 640) and approx(yo, 360)
+    assert H.target() == "Target: Enemy"
+    _, _, _, lx, ly, lz = camera(H)
+    assert approx(lx, 0) and approx(lz, -1)
+
+
+def test_free_mouse_circle_follows_cursor_in_viewport_space(world):
+    H = world
+    H.setMouseBehavior("Default")
+    H.setInput("MouseMovement", 900, 560)
+    H.setTargetScreen(900, 560)
+    H.runFrames(1 / 60, 5)
+
+    _, xo, _, yo, *_ = circle(H)
+    # Cursor viewport position: not shifted by the 36px top-bar inset.
+    assert approx(xo, 900) and approx(yo, 560)
+    assert H.target() == "Target: Enemy"
+
+    H.setTargetScreen(*CENTER)
+    H.runFrames(1 / 60, 3)
+    assert H.target() == "Target: None"
+
+
+def test_target_search_respects_fov_radius(world):
+    H = world
+    H.setInput("Gamepad1", 100, 250)
+    H.setTargetScreen(700, 360)  # 60px from the crosshair, inside the 80px FOV
+    H.runFrames(1 / 60, 5)
+    assert H.target() == "Target: Enemy"
+
+    H.setTargetScreen(760, 360)  # 120px away, outside the FOV
+    H.runFrames(1 / 60, 5)
+    assert H.target() == "Target: None"
+
+
+def test_touch_slider_changes_fov(world):
+    H = world
+    H.setDevice(True, False)
+    H.setInput("Touch", 100, 250)
+    H.setTargetScreen(*CENTER)
+    assert H.sliderText("FOV Radius") == "FOV Radius: 80"
+
+    H.touchSlider("FOV Radius", 100, 250)  # 75% of a 200px track -> 450
+    assert H.sliderText("FOV Radius") == "FOV Radius: 450"
+    H.runFrames(1 / 60, 1)
+    _, _, _, _, _, size_x, _ = circle(H)
+    assert approx(size_x, 900)
+
+
+def test_mouse_slider_drag_still_works(world):
+    H = world
+    H.setMouseBehavior("Default")
+    H.setInput("MouseMovement", 100, 250)
+    H.setTargetScreen(*CENTER)
+    H.mouseSlider("FOV Radius", 100, 200)  # 50% -> 300
+    assert H.sliderText("FOV Radius") == "FOV Radius: 300"
+
+
+# ---------------- camera override ----------------
 
 def test_protection_enabled_by_default_and_aims_at_target(world):
     H = world
     H.setInput("Gamepad1", 100, 250)
-    H.setTargetScreen(640, 360)
+    H.setTargetScreen(*CENTER)
     H.runFrames(1 / 60, 60)
-
     assert H.target() == "Target: Enemy"
     x, y, z, lx, ly, lz = camera(H)
     assert approx(x, 0) and approx(y, 10) and approx(z, 0)
@@ -70,73 +164,86 @@ def test_protection_enabled_by_default_and_aims_at_target(world):
 def test_game_camera_override_is_reverted_by_aim_lock(world):
     H = world
     H.setInput("Gamepad1", 100, 250)
-    H.setTargetScreen(640, 360)
+    H.setTargetScreen(*CENTER)
     H.runFrames(1 / 60, 60)
 
-    H.overrideCamera(5, 12, 3, 0, 0, 1)  # FPS game rewrites the camera each frame
+    H.overrideCamera(5, 12, 3, 0, 0, 1)
     x, y, z, lx, ly, lz = camera(H)
     assert approx(x, 0) and approx(y, 10) and approx(z, 0)
     assert approx(lx, 0) and approx(ly, 0) and approx(lz, -1)
 
 
-def test_controller_target_search_uses_crosshair_not_mouse(world):
+def test_game_camera_rewritten_in_render_stepped_is_overridden(world):
     H = world
     H.setInput("Gamepad1", 100, 250)
-    H.setTargetScreen(760, 360)  # 120px right of crosshair, outside FOV 20
-    H.runFrames(1 / 60, 5)
-    assert H.target() == "Target: None"
+    H.setTargetScreen(*CENTER)
+    H.runFrames(1 / 60, 20)
+
+    H.gameCamera(5, 12, 3, 0, 0, 1)  # FPS camera module writes every RenderStepped
+    H.runFrames(1 / 60, 10)
+    x, y, z, lx, ly, lz = camera(H)
+    assert approx(x, 0) and approx(y, 10) and approx(z, 0)
+    assert approx(lx, 0) and approx(ly, 0) and approx(lz, -1)
+    H.clearGameCamera()
 
 
-def test_mouse_circle_follows_cursor_and_uses_cursor_origin(world):
-    H = world
-    H.setInput("MouseMovement", 900, 560)
-    H.setTargetScreen(900, 560)
-    H.runFrames(1 / 60, 5)
-
-    xs, xo, ys, yo, _, _, _ = circle(H)
-    assert approx(xs, 0) and approx(xo, 900)
-    assert approx(ys, 0) and approx(yo, 560)
-    assert H.target() == "Target: Enemy"
-
-    # Target at the crosshair center is far from the mouse cursor -> ignored in mouse mode.
-    H.setTargetScreen(640, 360)
-    H.runFrames(1 / 60, 3)
-    assert H.target() == "Target: None"
-
+# ---------------- wall check ----------------
 
 def test_wall_check_blocks_solid_wall(world):
     H = world
     H.setInput("Gamepad1", 100, 250)
-    H.setTargetScreen(640, 360)
+    H.setTargetScreen(*CENTER)
     H.addWall(0, 10, -10, True)
     H.runFrames(1 / 60, 3)
     assert H.target() == "Target: None"
+    assert H.healthBarFor("Enemy") is False
 
 
 def test_wall_check_ignores_first_person_viewmodel(world):
     H = world
     H.setInput("Gamepad1", 100, 250)
-    H.setTargetScreen(640, 360)
+    H.setTargetScreen(*CENTER)
     H.addViewmodelWall(0, 10, -10)
     H.runFrames(1 / 60, 60)
     assert H.target() == "Target: Enemy"
-    lz = camera(H)[5]
-    assert approx(lz, -1)
+    assert approx(camera(H)[5], -1)
 
 
 def test_wall_check_ignores_non_collidable_parts(world):
     H = world
     H.setInput("Gamepad1", 100, 250)
-    H.setTargetScreen(640, 360)
+    H.setTargetScreen(*CENTER)
     H.addWall(0, 10, -10, False)
     H.runFrames(1 / 60, 3)
     assert H.target() == "Target: Enemy"
 
 
+def test_wall_check_ignores_point_blank_weapon_part(world):
+    H = world
+    H.setInput("Gamepad1", 100, 250)
+    H.setTargetScreen(*CENTER)
+    H.addWall(0, 10, -1.5, True)  # unnamed first-person gun 1.5 studs from camera
+    H.runFrames(1 / 60, 5)
+    assert H.target() == "Target: Enemy"
+
+
+def test_wall_check_still_blocks_wall_behind_weapon(world):
+    H = world
+    H.setInput("Gamepad1", 100, 250)
+    H.setTargetScreen(*CENTER)
+    H.addWall(0, 10, -1.5, True)
+    H.addWall(0, 10, -10, True)
+    H.runFrames(1 / 60, 3)
+    assert H.target() == "Target: None"
+
+
+# ---------------- custom rigs / health bars ----------------
+
 def test_custom_rig_hitbox_part_fallback(world):
     H = world
     H.setInput("Gamepad1", 100, 250)
-    H.setTargetScreen(640, 360)
-    H.renameEnemyAimPart("Hitbox")  # Urban Reload style custom hitbox naming
+    H.setTargetScreen(*CENTER)
+    H.renameEnemyAimPart("Hitbox")
     H.runFrames(1 / 60, 5)
     assert H.target() == "Target: Enemy"
+    assert H.healthBarFor("Enemy") is True
