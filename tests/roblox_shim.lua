@@ -39,13 +39,42 @@ V3mt = {
   end,
   __sub = function(a, b) return newV3(a.X - b.X, a.Y - b.Y, a.Z - b.Z) end,
   __add = function(a, b) return newV3(a.X + b.X, a.Y + b.Y, a.Z + b.Z) end,
+  __mul = function(a, b)
+    if type(a) == "number" then return newV3(b.X * a, b.Y * a, b.Z * a) end
+    return newV3(a.X * b, a.Y * b, a.Z * b)
+  end,
 }
 Vector3 = {new = newV3}
 
-local function norm3(x, y, z)
-  local m = math.sqrt(x*x + y*y + z*z)
-  if m < 1e-9 then return 0, 0, -1 end
-  return x/m, y/m, z/m
+-- Perspective camera projection into viewport pixels (top-left origin), matching
+-- what Roblox returns from Camera:WorldToViewportPoint (viewport space, so a
+-- default ScreenGui's coordinates line up with it).
+local VIEW_FOCAL = 640
+local GUI_INSET_X, GUI_INSET_Y = 0, 36 -- top bar: screen = viewport + inset
+
+local function camBasis(cf)
+  local L = cf.LookVector
+  local rx, ry, rz = -L.Z, 0, L.X
+  local rm = math.sqrt(rx*rx + ry*ry + rz*rz)
+  if rm < 1e-6 then rx, ry, rz = 1, 0, 0 else rx, ry, rz = rx/rm, ry/rm, rz/rm end
+  local ux = ry*L.Z - rz*L.Y
+  local uy = rz*L.X - rx*L.Z
+  local uz = rx*L.Y - ry*L.X
+  return L, {rx, ry, rz}, {ux, uy, uz}
+end
+
+local function projectPoint(cf, viewport, wp)
+  local L, r, u = camBasis(cf)
+  local P = cf.Position
+  local dx, dy, dz = wp.X - P.X, wp.Y - P.Y, wp.Z - P.Z
+  local z = dx*L.X + dy*L.Y + dz*L.Z
+  if z <= 0.05 then return newV3(-1, -1, z), false end
+  local x = dx*r[1] + dy*r[2] + dz*r[3]
+  local y = dx*u[1] + dy*u[2] + dz*u[3]
+  local sx = viewport.X * 0.5 + (x / z) * VIEW_FOCAL
+  local sy = viewport.Y * 0.5 - (y / z) * VIEW_FOCAL
+  local on = sx >= 0 and sx <= viewport.X and sy >= 0 and sy <= viewport.Y
+  return newV3(sx, sy, z), on
 end
 
 -- CFrame
@@ -58,7 +87,8 @@ CFmt.__index = {
     local lx = self.LookVector.X + (other.LookVector.X - self.LookVector.X) * a
     local ly = self.LookVector.Y + (other.LookVector.Y - self.LookVector.Y) * a
     local lz = self.LookVector.Z + (other.LookVector.Z - self.LookVector.Z) * a
-    lx, ly, lz = norm3(lx, ly, lz)
+    local m = math.sqrt(lx*lx + ly*ly + lz*lz)
+    if m < 1e-9 then lx, ly, lz = 0, 0, -1 else lx, ly, lz = lx/m, ly/m, lz/m end
     return makeCF(newV3(px, py, pz), newV3(lx, ly, lz))
   end,
 }
@@ -68,7 +98,9 @@ function makeCF(pos, look)
   return t
 end
 local function cfFromTo(pos, targetPos)
-  local lx, ly, lz = norm3(targetPos.X - pos.X, targetPos.Y - pos.Y, targetPos.Z - pos.Z)
+  local lx, ly, lz = targetPos.X - pos.X, targetPos.Y - pos.Y, targetPos.Z - pos.Z
+  local m = math.sqrt(lx*lx + ly*ly + lz*lz)
+  if m < 1e-9 then lx, ly, lz = 0, 0, -1 else lx, ly, lz = lx/m, ly/m, lz/m end
   return makeCF(pos, newV3(lx, ly, lz))
 end
 CFrame = {
@@ -89,7 +121,10 @@ Color3 = {
   fromHSV = function(h, s, v) return setmetatable({R = h, G = s, B = v}, C3mt) end,
 }
 
-UDim2 = {new = function(xs, xo, ys, yo) return {X = {Scale = xs, Offset = xo}, Y = {Scale = ys, Offset = yo}} end}
+UDim2 = {
+  new = function(xs, xo, ys, yo) return {X = {Scale = xs, Offset = xo}, Y = {Scale = ys, Offset = yo}} end,
+  fromOffset = function(x, y) return {X = {Scale = 0, Offset = x}, Y = {Scale = 0, Offset = y}} end,
+}
 UDim = {new = function(s, o) return {Scale = s, Offset = o} end}
 RaycastParams = {new = function() return {} end}
 
@@ -99,14 +134,19 @@ Enum = {
   TextXAlignment = {Left = enumItem("Left")},
   UserInputType = {
     MouseButton1 = enumItem("MouseButton1"), MouseMovement = enumItem("MouseMovement"),
-    Touch = enumItem("Touch"), Keyboard = enumItem("Keyboard"),
+    Touch = enumItem("Touch"), Keyboard = enumItem("Keyboard"), None = enumItem("None"),
     Gamepad1 = enumItem("Gamepad1"), Gamepad2 = enumItem("Gamepad2"),
     Gamepad3 = enumItem("Gamepad3"), Gamepad4 = enumItem("Gamepad4"),
     Gamepad5 = enumItem("Gamepad5"), Gamepad6 = enumItem("Gamepad6"),
     Gamepad7 = enumItem("Gamepad7"), Gamepad8 = enumItem("Gamepad8"),
   },
+  MouseBehavior = {
+    Default = enumItem("Default"),
+    LockCenter = enumItem("LockCenter"),
+    LockCurrentPosition = enumItem("LockCurrentPosition"),
+  },
   RaycastFilterType = {Exclude = enumItem("Exclude"), Include = enumItem("Include")},
-  RenderPriority = {Last = {Value = 2000}, First = {Value = 0}},
+  RenderPriority = {Last = {Value = 2000}, Camera = {Value = 200}, First = {Value = 0}},
 }
 
 -- Instances
@@ -224,7 +264,7 @@ function InstanceMethods.Raycast(self, origin, direction, params)
           local dx, dy, dz = wp.X - cx, wp.Y - cy, wp.Z - cz
           local dist = math.sqrt(dx*dx + dy*dy + dz*dz)
           if dist <= 0.5 then
-            return {Instance = wall, Position = wp}
+            return {Instance = wall, Position = wp, Distance = t * math.sqrt(len2)}
           end
         end
       end
@@ -303,15 +343,16 @@ RUN_STEPS = {}
 function RunService._methods.BindToRenderStep(self, name, priority, fn)
   table.insert(RUN_STEPS, {name = name, priority = priority, fn = fn})
 end
+RunService._methods.RenderStepped = newSignal()
 
 H_SCREEN = {x = 640, y = 360}
 
 local Camera = newInstance("Camera")
 ws.CurrentCamera = Camera
 Camera.ViewportSize = newV2(1280, 720)
-Camera.CFrame = makeCF(newV3(0, 10, 0), newV3(0, 0.5, -0.866))
+Camera.CFrame = makeCF(newV3(0, 10, 0), newV3(0, 0, -1))
 Camera._props._w2vp = function(pos)
-  return newV3(H_SCREEN.x, H_SCREEN.y, 5), true
+  return projectPoint(Camera._props.CFrame, Camera._props.ViewportSize, pos)
 end
 
 local function makeCharacter(name, headPos, partName)
@@ -348,8 +389,42 @@ Players.LocalPlayer = LocalPlayer
 Players._methods.GetPlayers = function(self) return {LocalPlayer, enemyPlayer} end
 
 UserInputService._state = {lastInput = Enum.UserInputType.Gamepad1, mouseLoc = newV2(100, 250)}
+UserInputService._props.TouchEnabled = false
+UserInputService._props.MouseEnabled = true
+UserInputService._props.MouseBehavior = Enum.MouseBehavior.Default
 UserInputService._methods.GetLastInputType = function(self) return self._state.lastInput end
-UserInputService._methods.GetMouseLocation = function(self) return self._state.mouseLoc end
+-- Screen space: the top bar inset is already added, like Roblox does.
+UserInputService._methods.GetMouseLocation = function(self)
+  local m = self._state.mouseLoc
+  return newV2(m.X + GUI_INSET_X, m.Y + GUI_INSET_Y)
+end
+
+-- Legacy Mouse object: UnitRay points through the cursor with the GUI inset
+-- handled (the cursor's viewport position is _state.mouseLoc).
+LocalPlayer._methods.GetMouse = function(self)
+  local cf = Camera._props.CFrame
+  local vp = Camera._props.ViewportSize
+  local L, r, u = camBasis(cf)
+  local m = UserInputService._state.mouseLoc
+  local mx = (m.X - vp.X * 0.5) / VIEW_FOCAL
+  local my = (vp.Y * 0.5 - m.Y) / VIEW_FOCAL
+  local dx = L.X + r[1] * mx + u[1] * my
+  local dy = L.Y + r[2] * mx + u[2] * my
+  local dz = L.Z + r[3] * mx + u[3] * my
+  local mag = math.sqrt(dx*dx + dy*dy + dz*dz)
+  return {UnitRay = {Direction = newV3(dx / mag, dy / mag, dz / mag)}}
+end
+
+-- Simulated game camera module: registered BEFORE the script loads, exactly
+-- like an FPS game's camera script, and rewrites Camera.CFrame every
+-- RenderStepped while active.
+local GAME_CAM = nil
+RunService._methods.RenderStepped:Connect(function()
+  if GAME_CAM then
+    Camera.CFrame = makeCF(newV3(GAME_CAM.x, GAME_CAM.y, GAME_CAM.z),
+                           newV3(GAME_CAM.lx, GAME_CAM.ly, GAME_CAM.lz))
+  end
+end)
 
 ws._walls = {}
 local extras = {}
@@ -366,19 +441,61 @@ local function infoLabel()
   return scroll:FindFirstChildOfClass("TextLabel")
 end
 
+local function sliderRow(prefix)
+  local main = screenGui():FindFirstChild("MainFrame")
+  local scroll = main:FindFirstChild("ScrollingFrame")
+  for _, child in ipairs(scroll._children) do
+    if child.ClassName == "Frame" then
+      for _, sub in ipairs(child._children) do
+        local text = sub._props.Text
+        if sub.ClassName == "TextLabel" and type(text) == "string" and string.sub(text, 1, #prefix) == prefix then
+          return child, sub
+        end
+      end
+    end
+  end
+end
+
+local function sliderBack(row)
+  for _, c in ipairs(row._children) do
+    if c.ClassName == "Frame" then return c end
+  end
+end
+
 H = {}
 function H.setInput(kind, mx, my)
   UserInputService._state.lastInput = Enum.UserInputType[kind]
   if mx then UserInputService._state.mouseLoc = newV2(mx, my) end
 end
-function H.setTargetScreen(x, y)
+function H.setDevice(touchEnabled, mouseEnabled)
+  UserInputService._props.TouchEnabled = touchEnabled
+  UserInputService._props.MouseEnabled = mouseEnabled
+end
+function H.setMouseBehavior(name)
+  UserInputService._props.MouseBehavior = Enum.MouseBehavior[name]
+end
+-- Places the enemy head at the world position that projects to viewport pixel
+-- (x, y) for the current camera (at `dist` studs in front of the camera).
+function H.setTargetScreen(x, y, dist)
   H_SCREEN.x = x; H_SCREEN.y = y
+  dist = dist or 20
+  local cf = Camera._props.CFrame
+  local vp = Camera._props.ViewportSize
+  local L, r, u = camBasis(cf)
+  local P = cf.Position
+  local ox = (x - vp.X * 0.5) * dist / VIEW_FOCAL
+  local oy = (vp.Y * 0.5 - y) * dist / VIEW_FOCAL
+  enemyHead._props.Position = newV3(
+    P.X + L.X * dist + r[1] * ox + u[1] * oy,
+    P.Y + L.Y * dist + r[2] * ox + u[2] * oy,
+    P.Z + L.Z * dist + r[3] * ox + u[3] * oy)
 end
 function H.runFrames(dt, n)
   n = n or 1
   table.sort(RUN_STEPS, function(a, b) return a.priority < b.priority end)
   for i = 1, n do
     for _, step in ipairs(RUN_STEPS) do step.fn(dt) end
+    RunService._methods.RenderStepped:Fire(dt)
   end
 end
 function H.circle()
@@ -400,8 +517,41 @@ end
 function H.overrideCamera(px, py, pz, lx, ly, lz)
   Camera.CFrame = makeCF(newV3(px, py, pz), newV3(lx, ly, lz))
 end
+function H.gameCamera(px, py, pz, lx, ly, lz)
+  GAME_CAM = {x = px, y = py, z = pz, lx = lx, ly = ly, lz = lz}
+end
+function H.clearGameCamera() GAME_CAM = nil end
 function H.target() return infoLabel().Text end
 function H.circleVisible() return fovCircle().Visible end
+function H.healthBarFor(name)
+  local gui = screenGui()
+  if not gui then return nil end
+  local b = gui:FindFirstChild("ESP_Bar_" .. name)
+  if not b then return nil end
+  return b._props.Enabled
+end
+function H.sliderText(prefix)
+  local _, label = sliderRow(prefix)
+  return label._props.Text
+end
+function H.touchSlider(prefix, startX, endX)
+  local back = sliderBack(sliderRow(prefix))
+  back._props.AbsolutePosition = newV2(100, 0)
+  back._props.AbsoluteSize = newV2(200, 4)
+  back.InputBegan:Fire({UserInputType = Enum.UserInputType.Touch, Position = newV2(startX, 300)})
+  UserInputService.InputChanged:Fire({UserInputType = Enum.UserInputType.Touch, Position = newV2(endX, 301)})
+  UserInputService.InputEnded:Fire({UserInputType = Enum.UserInputType.Touch, Position = newV2(endX, 301)})
+end
+function H.mouseSlider(prefix, startX, endX)
+  local back = sliderBack(sliderRow(prefix))
+  back._props.AbsolutePosition = newV2(100, 0)
+  back._props.AbsoluteSize = newV2(200, 4)
+  UserInputService._state.mouseLoc = newV2(startX, 300)
+  back.InputBegan:Fire({UserInputType = Enum.UserInputType.MouseButton1, Position = newV2(startX, 300)})
+  UserInputService._state.mouseLoc = newV2(endX, 301)
+  UserInputService.InputChanged:Fire({UserInputType = Enum.UserInputType.MouseMovement, Position = newV2(endX, 301)})
+  UserInputService.InputEnded:Fire({UserInputType = Enum.UserInputType.MouseButton1, Position = newV2(endX, 300)})
+end
 function H.addWall(x, y, z, canCollide)
   local wall = newInstance("Part")
   wall.Position = newV3(x, y, z)
@@ -433,5 +583,5 @@ function H.renameEnemyAimPart(newName)
   enemyHead._props.Name = newName
 end
 function H.resetCamera()
-  Camera.CFrame = makeCF(newV3(0, 10, 0), newV3(0, 0.5, -0.866))
+  Camera.CFrame = makeCF(newV3(0, 10, 0), newV3(0, 0, -1))
 end

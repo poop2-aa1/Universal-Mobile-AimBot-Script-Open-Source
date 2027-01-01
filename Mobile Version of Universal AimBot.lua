@@ -11,7 +11,7 @@ local Camera = workspace.CurrentCamera
 -- Protection Configuration
 local ProtectionSettings = {
     Enabled = true,
-    FOV = 20,
+    FOV = 80,
     Smoothness = 0.15,
     HardAim = false,
     TargetPart = "Head",
@@ -30,7 +30,10 @@ local HealthBarStorage = {}
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "SecretServiceUI"
 ScreenGui.ResetOnSpawn = false
-ScreenGui.IgnoreGuiInset = true 
+-- Keep the ScreenGui in viewport space: GUI offsets then use the same pixels
+-- as Camera:WorldToViewportPoint, so the FOV circle, the aim origin and the
+-- target search all line up on every device (including top-bar insets).
+ScreenGui.IgnoreGuiInset = false
 ScreenGui.Parent = PlayerGui
 
 local OpenButton = Instance.new("TextButton")
@@ -155,11 +158,11 @@ local function CreateSlider(name, min, max, default, callback)
     SliderMain.Parent = SliderBack
 
     local dragging = false
-    local function update()
-        local inputPos = UserInputService:GetMouseLocation().X
+    local function update(inputX)
         local sliderPos = SliderBack.AbsolutePosition.X
         local sliderWidth = SliderBack.AbsoluteSize.X
-        local pos = math.clamp((inputPos - sliderPos) / sliderWidth, 0, 1)
+        if sliderWidth <= 0 then return end
+        local pos = math.clamp((inputX - sliderPos) / sliderWidth, 0, 1)
         SliderMain.Size = UDim2.new(pos, 0, 1, 0)
         local value = min + (max - min) * pos
         if max > 1 then value = math.floor(value) else value = math.floor(value * 100) / 100 end
@@ -167,14 +170,32 @@ local function CreateSlider(name, min, max, default, callback)
         callback(value)
     end
 
+    -- Touch drags carry their own position; mouse drags use the cursor.
+    local function inputXOf(input)
+        if input.UserInputType == Enum.UserInputType.Touch then
+            return input.Position.X
+        end
+        return UserInputService:GetMouseLocation().X
+    end
+
+    local function isDragInput(input)
+        return input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch
+    end
+
     SliderBack.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = true update() end
+        if isDragInput(input) then
+            dragging = true
+            update(inputXOf(input))
+        end
     end)
     UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+        if isDragInput(input) then dragging = false end
     end)
     UserInputService.InputChanged:Connect(function(input)
-        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then update() end
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            update(inputXOf(input))
+        end
     end)
 end
 
@@ -201,18 +222,60 @@ local GAMEPAD_INPUT_TYPES = {
     [Enum.UserInputType.Gamepad8] = true,
 }
 
-local function isUsingGamepad()
-    return GAMEPAD_INPUT_TYPES[UserInputService:GetLastInputType()] == true
+local function isGamepadInput(inputType)
+    return GAMEPAD_INPUT_TYPES[inputType] == true
 end
 
--- Where the player is aiming from: a controller has no mouse cursor, so the
--- crosshair is the screen center. Mouse/touch uses the cursor position.
-local function getAimOrigin()
-    if isUsingGamepad() then
-        local viewport = Camera.ViewportSize
-        return Vector2.new(viewport.X * 0.5, viewport.Y * 0.5)
+-- Free-mouse games (MouseBehavior Default) aim with the cursor. Touch screens,
+-- controllers and mouse-locked FPS cameras (Urban Reload locks the cursor to
+-- the center) have no meaningful cursor, so they aim from the crosshair.
+local function usesCursorAim()
+    if not UserInputService.MouseEnabled then return false end
+    local lastInput = UserInputService:GetLastInputType()
+    if lastInput == Enum.UserInputType.Touch or isGamepadInput(lastInput) then
+        return false
+    end
+    if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+        return false
+    end
+    return true
+end
+
+-- The crosshair is the point the camera looks at, projected into viewport
+-- pixels. Projecting it (instead of assuming ViewportSize / 2) keeps the aim
+-- origin, the FOV circle and WorldToViewportPoint target positions in the
+-- same coordinate space on every device, including top-bar insets.
+local function getCrosshairOrigin()
+    local camPos = Camera.CFrame.Position
+    local lookPoint = camPos + Camera.CFrame.LookVector * 1000
+    local projected = Camera:WorldToViewportPoint(lookPoint)
+    return Vector2.new(projected.X, projected.Y)
+end
+
+-- Cursor position in viewport pixels. The legacy Mouse ray maps the cursor
+-- through the camera with the GUI inset handled, so projecting a far point
+-- along it gives a position comparable with WorldToViewportPoint.
+local function getCursorOrigin()
+    local mouse = LocalPlayer:GetMouse()
+    local unitRay = mouse and mouse.UnitRay
+    local dir = unitRay and unitRay.Direction
+    if dir and dir.Magnitude > 0.000001 then
+        local farPoint = Camera.CFrame.Position + dir * 1000
+        local projected, onScreen = Camera:WorldToViewportPoint(farPoint)
+        if projected.Z > 0 and onScreen then
+            return Vector2.new(projected.X, projected.Y)
+        end
     end
     return UserInputService:GetMouseLocation()
+end
+
+-- Where the player is aiming from: the crosshair for touch, controller and
+-- locked-mouse input; the cursor only for a free mouse.
+local function getAimOrigin()
+    if usesCursorAim() then
+        return getCursorOrigin()
+    end
+    return getCrosshairOrigin()
 end
 
 local function getAliveCharacter(player)
@@ -243,6 +306,10 @@ local function resolveAimPart(character)
     return nil
 end
 
+-- Collidable first-person geometry (guns, scopes, hands) sits within a couple
+-- of studs of the camera and changes name from game to game.
+local POINT_BLANK_DISTANCE = 2.5
+
 local function isVisible(part, targetCharacter)
     local char = LocalPlayer.Character
     local ignore = {}
@@ -263,13 +330,21 @@ local function isVisible(part, targetCharacter)
     params.RespectCanCollide = true
 
     local origin = Camera.CFrame.Position
-    local result = Workspace:Raycast(origin, part.Position - origin, params)
-    if result == nil then return true end
-    local hit = result.Instance
-    if hit then
+    for _ = 1, 3 do
+        local result = Workspace:Raycast(origin, part.Position - origin, params)
+        if result == nil then return true end
+        local hit = result.Instance
+        if not hit then return true end
         if char and hit:IsDescendantOf(char) then return true end
         if targetCharacter and hit:IsDescendantOf(targetCharacter) then return true end
         if part.Parent and hit:IsDescendantOf(part.Parent) then return true end
+        -- Not character geometry: if it is within arm's reach of the camera it
+        -- is the player's own weapon/scope, so ignore it and re-cast.
+        local hitPos = result.Position
+        local distance = result.Distance or (hitPos and (hitPos - origin).Magnitude) or math.huge
+        if distance >= POINT_BLANK_DISTANCE then return false end
+        table.insert(ignore, hit)
+        params.FilterDescendantsInstances = ignore
     end
     return false
 end
@@ -281,7 +356,7 @@ local function CreateHealthBar(player)
     billboard.StudsOffset = Vector3.new(0, 2.5, 0)
     billboard.AlwaysOnTop = true
     billboard.Enabled = false
-    
+
     local background = Instance.new("Frame", billboard)
     background.Size = UDim2.new(1, 0, 1, 0)
     background.BackgroundColor3 = Color3.fromRGB(0,0,0)
@@ -303,19 +378,19 @@ end
 -- INITIALIZE UI CONTROLS
 ----------------------------------------------------------------
 
-CreateToggle("Enable Protection", true, function(v) ProtectionSettings.Enabled = v end)
-CreateSlider("FOV Radius", 0, 600, 20, function(v) ProtectionSettings.FOV = v end)
-CreateSlider("Smoothness", 0, 1, 0.15, function(v) ProtectionSettings.Smoothness = v end)
-CreateToggle("Hard Aim", false, function(v) ProtectionSettings.HardAim = v end)
-CreateToggle("Wall Check", true, function(v) ProtectionSettings.WallCheck = v end)
-CreateToggle("Show FOV Circle", true, function(v) ProtectionSettings.ShowFOV = v end)
-CreateToggle("Show Health Bars", true, function(v) ProtectionSettings.ShowHealthBars = v end)
+CreateToggle("Enable Protection", ProtectionSettings.Enabled, function(v) ProtectionSettings.Enabled = v end)
+CreateSlider("FOV Radius", 0, 600, ProtectionSettings.FOV, function(v) ProtectionSettings.FOV = v end)
+CreateSlider("Smoothness", 0, 1, ProtectionSettings.Smoothness, function(v) ProtectionSettings.Smoothness = v end)
+CreateToggle("Hard Aim", ProtectionSettings.HardAim, function(v) ProtectionSettings.HardAim = v end)
+CreateToggle("Wall Check", ProtectionSettings.WallCheck, function(v) ProtectionSettings.WallCheck = v end)
+CreateToggle("Show FOV Circle", ProtectionSettings.ShowFOV, function(v) ProtectionSettings.ShowFOV = v end)
+CreateToggle("Show Health Bars", ProtectionSettings.ShowHealthBars, function(v) ProtectionSettings.ShowHealthBars = v end)
 
 local FOVCircle = Instance.new("Frame")
 FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
 FOVCircle.BackgroundTransparency = 1
 FOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
-FOVCircle.Size = UDim2.new(0, 40, 0, 40)
+FOVCircle.Size = UDim2.new(0, ProtectionSettings.FOV * 2, 0, ProtectionSettings.FOV * 2)
 FOVCircle.Parent = ScreenGui
 local Stroke = Instance.new("UIStroke", FOVCircle)
 Stroke.Color = Color3.fromRGB(0, 170, 255)
@@ -358,9 +433,10 @@ local function bindCameraLock(cam)
     -- Re-apply our aim whenever their camera update changes it.
     CameraLockConnection = cam:GetPropertyChangedSignal("CFrame"):Connect(function()
         if ApplyingAim then return end
-        if AimState.Active and AimState.CFrame then
-            setCameraCFrame(AimState.CFrame)
-        end
+        if not (AimState.Active and AimState.CFrame) then return end
+        -- Writing the same CFrame again would re-fire this signal; skip it.
+        if cam.CFrame == AimState.CFrame then return end
+        setCameraCFrame(AimState.CFrame)
     end)
 end
 
@@ -369,6 +445,16 @@ Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
     bindCameraLock(Camera)
 end)
 bindCameraLock(Camera)
+
+-- Some FPS cameras rewrite Camera.CFrame in RenderStepped every frame. This
+-- handler was connected after the game's camera script, so it runs after it
+-- and puts the aim back before the frame is drawn.
+RunService.RenderStepped:Connect(function()
+    if not (AimState.Active and AimState.CFrame) then return end
+    if not Camera then return end
+    if Camera.CFrame == AimState.CFrame then return end
+    setCameraCFrame(AimState.CFrame)
+end)
 
 local function applyAim(targetCF, dt)
     local applied
@@ -398,12 +484,9 @@ local function update(dt)
     if ProtectionSettings.Enabled and ProtectionSettings.ShowFOV then
         FOVCircle.Visible = true
         FOVCircle.Size = UDim2.new(0, ProtectionSettings.FOV * 2, 0, ProtectionSettings.FOV * 2)
-        if isUsingGamepad() then
-            -- Controller input has no mouse cursor; the crosshair is screen center.
-            FOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
-        else
-            FOVCircle.Position = UDim2.new(0, aimOrigin.X, 0, aimOrigin.Y)
-        end
+        -- aimOrigin is already in viewport pixels: the crosshair for touch,
+        -- controller and locked mouse, or the cursor for a free mouse.
+        FOVCircle.Position = UDim2.new(0, aimOrigin.X, 0, aimOrigin.Y)
     else
         FOVCircle.Visible = false
     end
@@ -452,28 +535,35 @@ local function update(dt)
     -- 3. Health Bars (With Wall Check)
     for _, player in pairs(Players:GetPlayers()) do
         pcall(function()
-            if player ~= LocalPlayer and player.Character and player.Character:FindFirstChild("Head") and player.Character:FindFirstChild("Humanoid") then
-                local bar = HealthBarStorage[player.Name]
-                if not bar then
-                    bar = CreateHealthBar(player)
-                    HealthBarStorage[player.Name] = bar
-                end
-                
-                local hum = player.Character.Humanoid
-                local head = player.Character.Head
-                
-                -- Check if setting is on, player is alive, and NOT behind a wall
-                if ProtectionSettings.ShowHealthBars and hum.Health > 0 and isVisible(head, player.Character) then
-                    bar.Enabled = true
-                    bar.Adornee = head
-                    local hp = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
-                    bar.Frame.Fill.Size = UDim2.new(hp, 0, 1, 0)
-                    bar.Frame.Fill.BackgroundColor3 = Color3.fromHSV(hp * 0.3, 1, 1)
-                else
+            local char = player.Character
+            local bar = HealthBarStorage[player.Name]
+            if player ~= LocalPlayer and char and char.Parent then
+                local head = resolveAimPart(char)
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if head and hum then
+                    if not bar then
+                        bar = CreateHealthBar(player)
+                        HealthBarStorage[player.Name] = bar
+                    end
+                    -- Only show when the player is alive and NOT behind a wall
+                    if ProtectionSettings.ShowHealthBars and hum.Health > 0 and isVisible(head, char) then
+                        bar.Enabled = true
+                        bar.Adornee = head
+                        local maxHealth = hum.MaxHealth
+                        if not maxHealth or maxHealth <= 0 then maxHealth = 100 end
+                        local hp = math.clamp(hum.Health / maxHealth, 0, 1)
+                        bar.Frame.Fill.Size = UDim2.new(hp, 0, 1, 0)
+                        bar.Frame.Fill.BackgroundColor3 = Color3.fromHSV(hp * 0.3, 1, 1)
+                    else
+                        bar.Enabled = false
+                    end
+                elseif bar then
                     bar.Enabled = false
+                    bar:Destroy()
+                    HealthBarStorage[player.Name] = nil
                 end
-            elseif HealthBarStorage[player.Name] then
-                HealthBarStorage[player.Name]:Destroy()
+            elseif bar then
+                bar:Destroy()
                 HealthBarStorage[player.Name] = nil
             end
         end)
